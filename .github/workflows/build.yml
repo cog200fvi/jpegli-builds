@@ -1,0 +1,167 @@
+name: Build
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Build even if the current upstream commit is already released
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.upstream.outputs.version }}
+      sha: ${{ steps.upstream.outputs.sha }}
+      needed: ${{ steps.upstream.outputs.needed }}
+    steps:
+      - name: Check upstream HEAD
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          json=$(gh api repos/google/jpegli/commits/main)
+          sha=$(echo "$json" | jq -r .sha)
+          date=$(echo "$json" | jq -r .commit.committer.date | cut -c1-10 | tr -d -)
+          version="${date}-${sha:0:7}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "$version" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            echo "Release $version already exists."
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New upstream commit, building $version."
+            echo "needed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.needed == 'true' || inputs.force
+    runs-on: windows-2022
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
+      UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+      VCPKG_VERSION: '2025.10.17'
+      VCPKG_ROOT: vcpkg
+      VCPKG_DISABLE_METRICS: 1
+      TRIPLET: x64-windows-static
+    steps:
+      - name: Checkout upstream
+        uses: actions/checkout@v4
+        with:
+          repository: google/jpegli
+          ref: ${{ needs.check.outputs.sha }}
+          submodules: recursive
+          path: jpegli
+
+      - name: Cache vcpkg
+        uses: actions/cache@v4
+        id: cache-vcpkg
+        with:
+          path: vcpkg
+          key: vcpkg-${{ env.VCPKG_VERSION }}-${{ env.TRIPLET }}
+
+      - name: Install vcpkg
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -x
+          git clone --depth 1 --branch "$VCPKG_VERSION" https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+
+      - name: Install libraries with vcpkg
+        shell: bash
+        run: |
+          set -x
+          "$VCPKG_ROOT/vcpkg" --triplet "$TRIPLET" install \
+            giflib \
+            libjpeg-turbo \
+            libpng \
+            libwebp \
+            pkgconf
+
+      - name: Configure
+        shell: bash
+        working-directory: jpegli
+        run: |
+          set -x
+          cmake -Bbuild -H. -A x64 \
+            -DJPEGLI_STATIC=ON \
+            -DJPEGLI_ENABLE_TOOLS=ON \
+            -DBUILD_TESTING=OFF \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/install" \
+            -DCMAKE_TOOLCHAIN_FILE="$GITHUB_WORKSPACE/$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" \
+            -DJPEGLI_ENABLE_JPEGLI_LIBJPEG=OFF \
+            -DJPEGLI_ENABLE_OPENEXR=OFF \
+            -DJPEGLI_ENABLE_TCMALLOC=OFF \
+            -DJPEGLI_ENABLE_DEVTOOLS=OFF \
+            -DVCPKG_TARGET_TRIPLET="$TRIPLET"
+
+      - name: Build and install
+        shell: bash
+        working-directory: jpegli
+        run: |
+          set -x
+          cmake --build build --config Release
+          cmake --build build --config Release --target install
+          ls -la "$GITHUB_WORKSPACE/install/bin"
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          $bin = "$env:GITHUB_WORKSPACE\install\bin"
+          python -c "open('test.ppm','wb').write(b'P6\n64 64\n255\n' + bytes([x % 256 for x in range(64*64*3)]))"
+          & "$bin\cjpegli.exe" test.ppm test.jpg -d 1.0
+          if ($LASTEXITCODE -ne 0) { throw 'cjpegli failed' }
+          & "$bin\djpegli.exe" test.jpg test.png
+          if ($LASTEXITCODE -ne 0) { throw 'djpegli failed' }
+          Get-Item test.jpg, test.png | Format-Table Name, Length
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $staging = "$env:GITHUB_WORKSPACE\staging"
+          New-Item -ItemType Directory $staging | Out-Null
+          Copy-Item "$env:GITHUB_WORKSPACE\install\bin\cjpegli.exe" $staging
+          Copy-Item "$env:GITHUB_WORKSPACE\install\bin\djpegli.exe" $staging
+          Copy-Item "$env:GITHUB_WORKSPACE\jpegli\LICENSE" "$staging\LICENSE.jpegli"
+          foreach ($pkg in 'giflib','libjpeg-turbo','libpng','libwebp','zlib') {
+            $copyright = "$env:GITHUB_WORKSPACE\$env:VCPKG_ROOT\installed\$env:TRIPLET\share\$pkg\copyright"
+            if (Test-Path $copyright) { Copy-Item $copyright "$staging\LICENSE.$pkg" }
+          }
+          Copy-Item "$env:GITHUB_WORKSPACE\jpegli\third_party\sjpeg\COPYING" "$staging\LICENSE.sjpeg"
+          Copy-Item "$env:GITHUB_WORKSPACE\jpegli\third_party\skcms\LICENSE" "$staging\LICENSE.skcms"
+          Copy-Item "$env:GITHUB_WORKSPACE\jpegli\third_party\highway\LICENSE" "$staging\LICENSE.highway"
+          $zip = "jpegli-$env:VERSION-windows-x64.zip"
+          Compress-Archive -Path "$staging\*" -DestinationPath $zip
+          (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower() + "  $zip" | Out-File "$zip.sha256" -Encoding ascii
+          Get-Content "$zip.sha256"
+
+      - name: Publish release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -x
+          zip="jpegli-${VERSION}-windows-x64.zip"
+          notes="Built from google/jpegli@${UPSTREAM_SHA} (windows x64, static)."
+          if gh release view "$VERSION" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload "$VERSION" "$zip" "$zip.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$VERSION" "$zip" "$zip.sha256" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$VERSION" \
+              --notes "$notes"
+          fi
